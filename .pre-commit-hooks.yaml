@@ -1,0 +1,7 @@
+- id: secret-guard
+  name: secret-guard
+  description: Stop secrets and .env files from being committed
+  entry: secret-guard staged
+  language: python
+  pass_filenames: false
+  stages: [pre-commit]
