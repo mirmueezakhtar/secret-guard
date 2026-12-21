@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "secret-guard"
+version = "1.0.0"
+description = "Pre-commit hook that stops secrets and .env files from being committed"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Mir Mueez Akhtar" }]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["secrets", "pre-commit", "git", "security", "api-keys"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+secret-guard = "secret_guard.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/mirmueezakhtar/secret-guard"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"*" = ["*.json", "*.txt", "*.yaml", "*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
