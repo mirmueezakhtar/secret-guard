@@ -39,17 +39,19 @@ Or with the [pre-commit](https://pre-commit.com) framework:
 ```yaml
 repos:
   - repo: https://github.com/mirmueezakhtar/secret-guard
-    rev: main
+    rev: main   # better: a commit hash, so updates do not come by surprise
     hooks:
       - id: secret-guard
 ```
+
+The hook stops accidents. Anyone can skip it with `--no-verify`, so run the check in CI as well.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `secret-guard staged` | scan staged changes (the hook runs this) |
-| `secret-guard scan [paths]` | scan files or folders, default `.` |
+| `secret-guard scan [paths]` | scan files or folders, default `.`. In a git repo, files that git ignores are left out, `--all-files` includes them |
 | `secret-guard history [--rev main~50..main] [--max-count N]` | scan commits; default is all branches |
 | `secret-guard baseline` | save current findings so only new ones fail |
 | `secret-guard install-hook` | write `.git/hooks/pre-commit` |
@@ -76,14 +78,14 @@ Generic rules (`password = "..."`, `api_key = "..."`) only fire when the value l
 
 ## How it works
 
-For staged changes it runs `git diff --cached -U0` and only checks added lines, keeping track of real line numbers from the hunk headers. Every line is matched against the provider regexes first; a specific match (like `ghp_...`) suppresses generic rules for the same text. Quoted strings of 32+ characters that are not hex and have Shannon entropy above 4.5 bits per character are reported as high-entropy. History mode is the same parser over `git log -p`.
+For staged changes it runs `git diff --cached -U0` and only checks added lines, keeping track of real line numbers from the hunk headers. Key stores such as `.p12` are binary and show no lines in a diff, so file names are checked separately. Every line is matched against the provider regexes first; a specific match (like `ghp_...`) suppresses generic rules for the same text. Quoted strings of 32+ characters that are not hex and have Shannon entropy above 4.5 bits per character are reported as high-entropy. History mode is the same parser over `git log -p`.
 
 ## Compared to other tools
 
 - **gitleaks** is the reference tool: very fast (Go), many rules, great for CI. It is a separate binary to install; this is a `pip install` that Python developers usually already have set up, with simple suppression options.
 - **detect-secrets** (Yelp) works with baselines too and has plugins. It does not block secret files like `.env` by name, and its output is aimed at its audit workflow.
 
-My [leak-guard](https://github.com/mirmueezakhtar/leak-guard) is a Go version focused on speed for big repos.
+[leak-guard](https://github.com/mirmueezakhtar/leak-guard) is a Go version focused on speed for big repos.
 
 ## Limitations
 
