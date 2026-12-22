@@ -156,3 +156,48 @@ def test_sarif(repo, capsys):
     doc = json.loads(capsys.readouterr().out)
     assert doc["runs"][0]["results"][0]["ruleId"] == "github-pat"
     assert GH not in json.dumps(doc)
+
+
+def test_binary_and_empty_secret_files_are_blocked(repo, capsys):
+    (repo / "store.p12").write_bytes(b"\0\1\2" * 50)
+    (repo / ".env").write_text("")
+    subprocess.run(["git", "add", "-A", "-f"], cwd=repo, check=True)
+    assert main(["-f", "json", "staged"]) == 1
+    assert set(json.loads(capsys.readouterr().out)["blocked_files"]) == {"store.p12", ".env"}
+
+
+def test_line_that_looks_like_a_diff_header(repo, capsys):
+    (repo / "a.txt").write_text(f"++ b/fake.png\nkey {AWS}\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    assert main(["-f", "json", "staged"]) == 1
+    found = json.loads(capsys.readouterr().out)["findings"]
+    assert [(f["file"], f["line"]) for f in found] == [("a.txt", 2)]
+
+
+def test_other_diff_settings_and_urdu_file_names(repo, capsys):
+    subprocess.run(["git", "config", "diff.noprefix", "true"], cwd=repo, check=True)
+    (repo / "نوٹ.txt").write_text(f"key {AWS}\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    assert main(["-f", "json", "staged"]) == 1
+    assert json.loads(capsys.readouterr().out)["findings"][0]["file"] == "نوٹ.txt"
+
+
+def test_staged_in_a_subfolder_uses_the_ignore_file_of_the_repo(repo, monkeypatch):
+    (repo / "sub").mkdir()
+    (repo / "sub" / "a.txt").write_text(f"key {AWS}\n")
+    (repo / ".secretguardignore").write_text("sub/*\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    monkeypatch.chdir(repo / "sub")
+    assert main(["staged"]) == 0
+
+
+def test_scan_leaves_out_what_git_ignores(repo, capsys):
+    (repo / ".gitignore").write_text(".env\n")
+    (repo / ".env").write_text(f"KEY={AWS}\n")
+    assert main(["scan"]) == 0
+    assert main(["scan", "--all-files"]) == 1
+
+
+def test_damaged_baseline(repo, capsys):
+    (repo / ".secret-guard-baseline.json").write_text("{")
+    assert main(["scan"]) == 2
