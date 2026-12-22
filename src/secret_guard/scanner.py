@@ -112,7 +112,7 @@ def scan_line(line: str, path: str, n: int, cfg: Config) -> list[Finding]:
 def scan_text(text: str, path: str, cfg: Config, lines: list[int] | None = None) -> list[Finding]:
     out = []
     wanted = set(lines) if lines is not None else None
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(text.split("\n"), 1):
         if wanted is not None and n not in wanted:
             continue
         if len(line) > 4000:
@@ -126,12 +126,25 @@ def _skip_path(rel: str) -> bool:
     return any(lower.endswith(e) for e in SKIP_EXT)
 
 
-def scan_files(paths: list[str], cfg: Config) -> tuple[list[Finding], list[str]]:
+def git_files(folder: Path) -> list[Path] | None:
+    """Files that are or could be committed. None outside of a git repo."""
+    try:
+        out = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], folder)
+    except (RuntimeError, OSError):
+        return None
+    return [folder / n for n in dict.fromkeys(out.split("\0")) if n]
+
+
+def scan_files(paths: list[str], cfg: Config, all_files: bool = False) -> tuple[list[Finding], list[str]]:
     findings, blocked = [], []
     files = []
     for p in paths:
         pp = Path(p)
         if pp.is_dir():
+            listed = None if all_files else git_files(pp)
+            if listed is not None:
+                files += [f for f in listed if f.is_file() and not SKIP_DIRS & set(f.relative_to(pp).parts[:-1])]
+                continue
             for d, dirs, names in os.walk(pp):
                 dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
                 files += [Path(d) / n for n in names]
@@ -158,52 +171,76 @@ def scan_files(paths: list[str], cfg: Config) -> tuple[list[Finding], list[str]]
 
 
 def git(args: list[str], cwd: Path) -> str:
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=cwd, capture_output=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or f"git {' '.join(args)} failed")
     return r.stdout
 
 
-HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+DIFF = ["--no-color", "-U0", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"]
 
 
 def parse_diff(diff: str, cfg: Config, commit: str = "") -> tuple[list[Finding], list[str]]:
     """Only added lines are scanned, so old secrets already in the file do not block new commits."""
     findings, blocked = [], []
-    path, line_no = None, 0
-    for raw in diff.splitlines():
-        if raw.startswith("+++ "):
-            target = raw[4:]
-            path = None if target == "/dev/null" else target[2:] if target.startswith("b/") else target
-            if path and not cfg.ignored(path) and blocked_filename(path) and path not in blocked:
-                blocked.append(path)
-            continue
-        if raw.startswith("commit ") and len(raw) >= 47:
-            commit = raw[7:47]
+    path, line_no, old_left, new_left = None, 0, 0, 0
+
+    def check_name(name: str) -> None:
+        if not cfg.ignored(name) and blocked_filename(name) and name not in blocked:
+            blocked.append(name)
+
+    for raw in diff.split("\n"):
+        # inside a hunk every line is content, also one that looks like a header ("+++ b/x")
+        if old_left > 0 or new_left > 0:
+            if raw.startswith("+"):
+                new_left -= 1
+                if path and not cfg.ignored(path) and not _skip_path(path):
+                    for f in scan_line(raw[1:], path, line_no, cfg):
+                        f.commit = commit
+                        findings.append(f)
+                line_no += 1
+            elif raw.startswith("-"):
+                old_left -= 1
+            elif raw.startswith(" "):
+                old_left -= 1
+                new_left -= 1
+                line_no += 1
             continue
         m = HUNK.match(raw)
         if m:
-            line_no = int(m.group(1))
-            continue
-        if path is None or cfg.ignored(path) or _skip_path(path):
-            continue
-        if raw.startswith("+") and not raw.startswith("+++"):
-            for f in scan_line(raw[1:], path, line_no, cfg):
-                f.commit = commit
-                findings.append(f)
-            line_no += 1
-        elif raw.startswith(" "):
-            line_no += 1
+            old_left, line_no = int(m.group(1) or 1), int(m.group(2))
+            new_left = int(m.group(3) or 1)
+        elif raw.startswith("+++ "):
+            target = raw[4:].rstrip("\t")
+            path = None if target == "/dev/null" else target[2:]
+            if path:
+                check_name(path)
+        elif raw.startswith("commit ") and len(raw) >= 47:
+            commit = raw[7:47]
+        elif raw.startswith("Binary files ") and raw.endswith(" differ"):
+            # key stores (.p12, .jks) are binary and have no "+++" line
+            name = raw[:-7].rpartition(" and ")[2]
+            if name.startswith("b/"):
+                check_name(name[2:])
+        elif raw.startswith("rename to "):
+            check_name(raw[10:])
     return findings, blocked
 
 
 def scan_staged(cfg: Config) -> tuple[list[Finding], list[str]]:
-    diff = git(["diff", "--cached", "--no-color", "-U0", "--diff-filter=ACMR", "--no-ext-diff"], cfg.root)
-    return parse_diff(diff, cfg)
+    findings, blocked = parse_diff(git(["diff", "--cached", "--diff-filter=ACMRT", *DIFF], cfg.root), cfg)
+    # empty files are in no diff output
+    for name in git(["diff", "--cached", "--name-only", "-z", "--diff-filter=ACRT"], cfg.root).split("\0"):
+        if name and name not in blocked and not cfg.ignored(name) and blocked_filename(name):
+            blocked.append(name)
+    return findings, blocked
 
 
 def scan_history(cfg: Config, rev: str = "--all", max_count: int | None = None) -> tuple[list[Finding], list[str]]:
-    args = ["log", "-p", "-U0", "--no-color", "--format=commit %H"]
+    args = ["log", "-p", "--format=commit %H", *DIFF]
     if max_count:
         args.append(f"--max-count={max_count}")
     args.append(rev)

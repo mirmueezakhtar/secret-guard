@@ -61,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("staged", help="scan staged changes (what the pre-commit hook runs)")
     s = sub.add_parser("scan", help="scan files or folders")
     s.add_argument("paths", nargs="*", default=["."])
+    s.add_argument("--all-files", action="store_true", help="also look at files that git ignores")
     h = sub.add_parser("history", help="scan git history")
     h.add_argument("--rev", default="--all", help="revision range, default all branches")
     h.add_argument("--max-count", type=int)
@@ -71,6 +72,12 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     root = Path.cwd()
+    if args.command in ("staged", "history"):
+        try:
+            root = Path(git(["rev-parse", "--show-toplevel"], root).strip())  # diff paths start there
+        except RuntimeError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     if args.command == "rules":
         for pid, desc, _ in PATTERNS:
             print(f"{pid:28} {desc}")
@@ -94,15 +101,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     baseline_path = root / args.baseline
-    cfg = Config(root, entropy=not args.no_entropy,
-                 baseline=set() if args.command == "baseline" else load_baseline(baseline_path))
+    try:
+        known = set() if args.command == "baseline" else load_baseline(baseline_path)
+    except (ValueError, KeyError, AttributeError):
+        print(f"error: {baseline_path} is damaged", file=sys.stderr)
+        return 2
+    cfg = Config(root, entropy=not args.no_entropy, baseline=known)
     try:
         if args.command == "staged":
             findings, blocked = scan_staged(cfg)
         elif args.command == "history":
             findings, blocked = scan_history(cfg, args.rev, args.max_count)
         else:
-            findings, blocked = scan_files(args.paths, cfg)
+            findings, blocked = scan_files(args.paths, cfg, getattr(args, "all_files", False))
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
